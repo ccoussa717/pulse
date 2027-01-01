@@ -49,7 +49,7 @@ if __name__ == '__main__':
     if os.getenv("PULSE_TEST_BINARY"):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
-            for name in ["recorder","mac-launch","temperatures.py"]:
+            for name in ["recorder","mac-launch","temperatures.py","VERSION"]:
                 shutil.copy(name,root/name)
             shutil.copy(os.environ["PULSE_TEST_BINARY"],root/"pulse")
             (root/"command").symlink_to(root/"mac-launch")

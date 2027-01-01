@@ -213,7 +213,9 @@ def collect(db):
 
 def main():
     os.umask(0o077)
-    parser=argparse.ArgumentParser()
+    parser=argparse.ArgumentParser(prog="pulse")
+    version=Path(__file__).resolve().with_name("VERSION").read_text().strip()
+    parser.add_argument("--version",action="version",version=f"Pulse v{version}")
     parser.add_argument('action',nargs='?',default='record',choices=['record','snapshot','agents','models','history','incidents','inspect','compare'])
     parser.add_argument('args',nargs='*')
     parser.add_argument('--json',action='store_true',help='JSON is the default for reports')

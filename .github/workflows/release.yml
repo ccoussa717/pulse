@@ -1,7 +1,14 @@
 name: Build Pulse
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish an existing version tag (select that tag as the ref)"
+        type: boolean
+        default: false
   push:
+    branches: [main]
+    paths: [VERSION]
     tags: ["v*"]
 permissions:
   contents: read
@@ -45,16 +52,33 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           export PATH="$RUNNER_TEMP/venv/bin:$PATH"
           python3 -m pip install psutil==7.1.0
-          tag="$GITHUB_REF_NAME"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then tag=v0.0.0; fi
+          python3 test_version.py
+          tag="v$(cat VERSION)"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
           python3 release.py "$tag"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pulse-${{ matrix.arch }}
           path: dist/*.tar.gz
           if-no-files-found: error
+  tag:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'ccoussa717/pulse'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+      - name: Tag the tested commit without moving any existing tag
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          tag="$(python3 tag_version.py)"
+          git push origin "refs/tags/$tag"
   publish:
-    if: github.event_name == 'push' && github.repository == 'ccoussa717/pulse'
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish) && github.repository == 'ccoussa717/pulse'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
