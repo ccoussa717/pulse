@@ -1,0 +1,15 @@
+[Unit]
+Description=Pulse local flight recorder
+
+[Service]
+ExecStart=%h/pulse/recorder
+Restart=on-failure
+RestartSec=10
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=96M
+CPUQuota=5%
+
+[Install]
+WantedBy=default.target

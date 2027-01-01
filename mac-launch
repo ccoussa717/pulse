@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Run reports, or supervise a session recorder unless launchd already owns it."""
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import time
+
+base = Path(__file__).resolve().parent
+darwin = sys.platform == "darwin" or os.getenv("PULSE_SAMPLER") == "darwin"
+state = "Library/Application Support/Pulse" if darwin else ".local/state/pulse"
+os.environ.setdefault("PULSE_DIR", str(Path.home() / state))
+
+if len(sys.argv) > 1:
+    runpy.run_path(str(base / "recorder"), run_name="__main__")
+    sys.exit(0)
+
+if not sys.stdin.isatty() or not sys.stdout.isatty():
+    sys.exit("Use a terminal or run pulse snapshot")
+
+db = Path(os.environ["PULSE_DIR"]).resolve() / "pulse.db"
+child = subprocess.Popen([sys.executable, str(base / "mac-launch"), "record"])
+try:
+    for _ in range(100):
+        if child.poll() not in (None,0):
+            sys.exit("Pulse recorder could not start")
+        if db.exists() and db.stat().st_size > 0:
+            import sqlite3
+            try:
+                with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True) as conn:
+                    ready=conn.execute("SELECT 1 FROM frames LIMIT 1").fetchone()
+                conn.close()
+                if ready:
+                    break
+            except sqlite3.OperationalError:
+                pass
+        time.sleep(.1)
+    else:
+        sys.exit("No samples after 10 seconds. Check brew services info pulse")
+    sys.exit(subprocess.call([str(base / "pulse")]))
+finally:
+    if child.poll() is None:
+        child.terminate()
+    child.wait()

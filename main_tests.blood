@@ -1,0 +1,8 @@
+namespace pulse
+
+test "rewind stops at oldest retained sample" {
+    assert step(21, -10, 20, 50) == 20
+}
+test "forward cannot inspect the future" {
+    assert step(45, 10, 20, 50) == 50
+}

@@ -1,0 +1,74 @@
+name: Build Pulse
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: linux-x86_64
+            digest: 9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083
+          - os: macos-15
+            arch: macos-arm64
+            digest: f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Compile, exercise terminal and test archive
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew install ncurses sqlite tmux
+            export CPATH="$(brew --prefix ncurses)/include:$(brew --prefix sqlite)/include"
+            export LIBRARY_PATH="$(brew --prefix ncurses)/lib:$(brew --prefix sqlite)/lib"
+          else
+            sudo apt-get update
+            sudo apt-get install -y clang libncurses-dev libsqlite3-dev tmux
+          fi
+          mkdir "$RUNNER_TEMP/compiler"
+          curl --retry 3 -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-$ARCH.tar.gz" -o "$RUNNER_TEMP/blood.tgz"
+          echo "$DIGEST  $RUNNER_TEMP/blood.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/blood.tgz" -C "$RUNNER_TEMP/compiler"
+          chmod -R go-w "$RUNNER_TEMP/compiler"
+          export BLOOD="$RUNNER_TEMP/compiler/blood"
+          export BLOOD_CACHE_DIR="$RUNNER_TEMP/blood-cache"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
+          python3 -m pip install psutil==7.1.0
+          tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then tag=v0.0.0; fi
+          python3 release.py "$tag"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pulse-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push' && github.repository == 'ccoussa717/pulse'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          merge-multiple: true
+          pattern: pulse-*
+      - name: Publish both tested builds together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum "pulse-${GITHUB_REF_NAME#v}-"{linux-x86_64,macos-arm64}.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --draft *.tar.gz SHA256SUMS
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false

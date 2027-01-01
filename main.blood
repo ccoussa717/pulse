@@ -1,0 +1,384 @@
+namespace pulse
+
+extern service Host {
+    fn open() -> i64 = "pulse_open"
+    fn close() = "pulse_close"
+    fn width() -> i64 = "pulse_width"
+    fn height() -> i64 = "pulse_height"
+    fn key() -> i64 = "pulse_key"
+    fn x() -> i64 = "pulse_x"
+    fn y() -> i64 = "pulse_y"
+    fn load(id: i64) -> i64 = "pulse_load"
+    fn query(kind: i64, id: i64) -> i64 = "pulse_query"
+    fn now() -> i64 = "pulse_now"
+    fn value(path: [u8], count: i64) -> i64 = "pulse_value"
+    fn put(y: i64, x: i64, ink: i64, text: [u8]) = "pulse_put"
+    fn label(y: i64, x: i64, ink: i64, width: i64, path: [u8]) = "pulse_label"
+    fn clock(y: i64, x: i64, stamp: i64, ink: i64) = "pulse_clock"
+    fn events(y: i64, rows: i64, id: i64, width: i64) = "pulse_events"
+    fn graph(y: i64, x: i64, width: i64, field: i64, id: i64, span: i64, ink: i64, height: i64) -> i64 = "pulse_graph"
+}
+
+fn step(at: i64, delta: i64, oldest: i64, newest: i64) -> i64 {
+    let n = at + delta
+    if n < oldest { oldest } else if n > newest { newest } else { n }
+}
+
+fn put(y: i64, x: i64, ink: i64, text: str) needs { Host } {
+    Host.put(y,x,ink,std.bytes.of_str(text))
+}
+
+fn label(y: i64, x: i64, ink: i64, width: i64, path: str) needs { Host } {
+    Host.label(y,x,ink,width,std.bytes.of_str(path))
+}
+
+fn val(path: str) -> i64 needs { Host } { Host.value(std.bytes.of_str(path),0) }
+fn count(path: str) -> i64 needs { Host } { Host.value(std.bytes.of_str(path),1) }
+
+fn fill(n: i64, glyph: str) -> str {
+    let s = ""
+    for _i in 0..n { s.push(glyph) }
+    s
+}
+
+fn percent(n: i64) -> str {
+    if n < 0 { "—" } else { "$n%" }
+}
+
+fn size(n: i64) -> str {
+    if n < 0 { "—" } else if n < 1024 { "$n MiB" }
+    else { "${n / 1024}.${n % 1024 * 10 / 1024} GiB" }
+}
+
+fn metric(y: i64, x: i64, w: i64, title: str, n: i64, field: i64, id: i64) needs { Host } {
+    put(y,x,5,title)
+    put(y,x+6,if n >= 90 { 3 } else { 1 },percent(n))
+    let len = w-13
+    if field > 0 {
+        let _start = Host.graph(y,x+11,len,field,id,len,2,1)
+    } else if n >= 0 {
+        let blocks = step(0,n*len/100,0,len)
+        put(y,x+11,if n >= 90 { 4 } else { 6 },fill(blocks,"━"))
+        put(y,x+11+blocks,5,fill(len-blocks,"─"))
+    }
+}
+
+struct View {
+    page: i64 = 1
+    cursor: i64 = 0
+    selected: i64 = 0
+    detail: bool = false
+    compare: bool = false
+    help: bool = false
+    span: i64 = 900
+}
+
+fn area(x: i64, w: i64, title: str, n: i64, field: i64, id: i64, ink: i64) needs { Host } {
+    put(3,x,ink,title)
+    put(4,x,if n >= 90 { 3 } else { 1 },percent(n))
+    let len = w-9
+    let _start = Host.graph(2,x+7,len,field,id,len,ink,4)
+}
+
+fn core_panel(v: View, w: i64, bottom: i64) needs { Host } {
+    let n = step(0,count("$$.core_pct"),0,4096)
+    let sensors = step(0,count("$$.zones"),0,4096)
+    let cols = (w-24)/22
+    let stride = (w-24)/cols
+    let lines = bottom-11
+    let pages = step(0,(n+cols*lines-1)/(cols*lines),1,4096)
+    let zone_pages = step(0,(sensors+lines-1)/lines,1,4096)
+    let total = if pages > zone_pages { pages } else { zone_pages }
+    let page = step(v.selected,0,0,total-1)
+    put(10,3,2,"LOGICAL CPUs")
+    if total > 1 { put(10,19,5,"↑ ↓  ${page+1}/$total") }
+    put(10,w-19,3,"THERMAL ZONES")
+    if n <= 0 { put(11,3,5,"No core data in this sample") }
+    let start = (page % pages)*cols*lines
+    for i in start..step(start,cols*lines,start,n) {
+        let y = 11+(i-start)/cols
+        let x = 3+(i-start)%cols*stride
+        let load = val("$$.core_pct[$i]")
+        let bar = stride-15
+        let filled = step(0,(load*bar+99)/100,0,bar)
+        let ink = if load >= 90 { 4 } else if load >= 70 { 3 } else { 6 }
+        put(y,x,5,"CPU $i")
+        put(y,x+8,ink,fill(filled,"━"))
+        put(y,x+8+filled,5,fill(bar-filled,"─"))
+        put(y,x+9+bar,1,percent(load))
+    }
+    if sensors <= 0 { put(11,w-19,5,"Unavailable") }
+    let first = (page % zone_pages)*lines
+    for i in first..step(first,lines,first,sensors) {
+        let c = val("$$.zones[$i].c")
+        let r = 11+i-first
+        label(r,w-19,5,9,"$$.zones[$i].label")
+        put(r,w-9,if c >= 90 { 4 } else { 3 },"$c°C")
+    }
+}
+
+fn path_for(page: i64) -> str {
+    if page == 2 { "$$.processes" } else if page == 3 { "$$.models" } else { "$$.agents" }
+}
+
+fn overview(y: i64, w: i64, bottom: i64) needs { Host } {
+    if y+4 > bottom { return }
+    put(y,3,2,"BUSIEST  /  CPU")
+    put(y,w-39,5,"PID        CPU %     RSS         STATE")
+    let n = step(0,count("$$.processes"),0,step(0,bottom-y-4,0,8))
+    for i in 0..n {
+        let item = "$$.processes[$i]"
+        let r = y+1+i
+        label(r,5,1,w-46,"$item.name")
+        label(r,w-39,5,9,"$item.pid")
+        label(r,w-28,6,8,"$item.cpu")
+        put(r,w-18,1,size(val("$item.rss")))
+        label(r,w-7,5,4,"$item.state")
+    }
+    put(y+n+2,3,2,"OLLAMA")
+    let loaded = count("$$.models")
+    if loaded > 0 { label(y+n+2,12,1,w-46,"$$.models[0].name") }
+    else { put(y+n+2,12,5,if loaded < 0 { "Unavailable" } else { "No models loaded" }) }
+    let rd = val("$$.read_kib")
+    let wr = val("$$.write_kib")
+    if rd >= 0 && w >= 80 { put(y+n+2,w-36,5,"I/O   ↓ $rd   ↑ $wr KiB/s") }
+}
+
+fn table(v: View, w: i64, bottom: i64, rows: i64) needs { Host } {
+    let path = path_for(v.page)
+    if v.page == 3 {
+        put(10,3,2,"OLLAMA   /   RESIDENT MODELS")
+        if rows < 0 { put(12,3,3,"Local model endpoint unavailable") }
+        if rows == 0 { put(12,3,5,"No models loaded") }
+        if rows > 0 {
+            put(11,w-32,5,if val("$$.mac") == 1 { "GPU ALLOC     CONTEXT LIMIT" } else { "VRAM          CONTEXT LIMIT" })
+            for i in 0..step(0,rows,0,bottom-12) {
+                label(12+i,3,1,w-37,"$path[$i].name")
+                put(12+i,w-32,6,size(val("$path[$i].vram")))
+                label(12+i,w-18,1,12,"$path[$i].context")
+            }
+        }
+        return
+    }
+    let agents = v.page == 1
+    put(10,3,2,if agents { "AGENTS  /  RUNTIMES" } else { "PROCESSES  /  TOP CPU" })
+    put(10,w-39,5,"PID        CPU %     RSS         ")
+    put(10,w-7,5,if agents { "PROCS" } else { "STATE" })
+    if rows <= 0 {
+        put(12,3,5,"No recognized runtimes. Press 2 for processes.")
+        return
+    }
+    let space = bottom-11
+    let start = if v.detail { v.selected } else { v.selected / space * space }
+    let stop = if v.detail { start+1 } else { step(start,space,start,rows) }
+    for i in start..stop {
+        let y = 11+i-start
+        let item = "$path[$i]"
+        let active = i == v.selected
+        let ink = if active { 8 } else { 1 }
+        if active {
+            put(y,2,8,fill(w-4," "))
+            put(y,3,8,"›")
+        }
+        label(y,5,ink,w-46,"$item.name")
+        label(y,w-39,ink,9,"$item.pid")
+        label(y,w-28,ink,8,"$item.cpu")
+        put(y,w-18,ink,size(val("$item.rss")))
+        label(y,w-7,ink,5,if agents { "$item.count" } else { "$item.state" })
+        if v.detail {
+            put(y+1,4,3,"DETAIL")
+            if agents {
+                put(y+1,13,5,"Root + busiest descendants  /  PID ← parent")
+                let scope = size(val("$item.scope_mib"))
+                let limit = size(val("$item.limit_mib"))
+                if val("$$.mac") == 1 {
+                    put(y+2,4,2,"macOS   /   Process family by parent PID")
+                    put(y+3,4,5,"RSS includes shared memory. CPU is per core.")
+                } else {
+                    put(y+2,4,2,"CGROUP")
+                    label(y+2,13,1,w-46,"$item.scope")
+                    put(y+2,w-31,5,"$scope / $limit")
+                    put(y+3,4,5,"Scope counters   limit hits")
+                    label(y+3,33,3,10,"$item.hits")
+                    put(y+3,45,5,"OOM kills")
+                    label(y+3,56,3,10,"$item.kills")
+                }
+                let n = count("$item.children")
+                for j in 0..step(0,n,0,bottom-y-4) {
+                    let sub = "$item.children[$j]"
+                    let r = y+4+j
+                    put(r,4,2,if j == 0 { "◆" } else { "└" })
+                    label(r,7,1,w-48,"$sub.name")
+                    label(r,w-39,5,9,"$sub.pid")
+                    label(r,w-28,5,9,"$sub.ppid")
+                    put(r,w-18,6,size(val("$sub.rss")))
+                }
+            } else {
+                put(y+1,13,5,"Parent PID")
+                label(y+1,25,1,10,"$item.ppid")
+            }
+        }
+    }
+    if agents && !v.detail { overview(12+stop-start,w,bottom) }
+}
+
+fn draw(v: View, id: i64, latest: i64, w: i64, h: i64, rows: i64) needs { Host } {
+    if w < 72 || h < 22 {
+        put(0,0,3,"PULSE  /  resize to 72 × 22 or larger")
+        return
+    }
+    let stamp = val("$$.stamp")
+    put(1,2,2,"▂▅█▃  PULSE")
+    label(1,17,5,w-52,"")
+    put(1,w-34,5,"#$id")
+    if v.cursor > 0 { put(1,w-22,3,"◀ REWIND") }
+    else if Host.now()-stamp > 6 { put(1,w-22,4,"! STALE") }
+    else { put(1,w-22,6,"● LIVE") }
+    Host.clock(1,w-10,stamp,1)
+    let half = (w-4)/2
+    area(3,half,"CPU",val("$$.cpu"),1,id,2)
+    area(3+half,half,"RAM",val("$$.mem"),2,id,6)
+    let mac = val("$$.mac") == 1
+    if mac {
+        let swap = size(val("$$.swap_mib"))
+        put(7,3,5,"SWAP")
+        put(7,9,1,"$swap used")
+    } else {
+        metric(7,3,half,"GPU",val("$$.gpu"),3,id)
+    }
+    metric(7,3+half,half,"DISK",val("$$.disk"),0,id)
+    let t = val("$$.temp")
+    let cores = val("$$.cores")
+    put(6,3,5,if mac { "$cores cores" } else if t < 0 { "CPU —" } else { "CPU $t°C" })
+    let used = size(val("$$.ram_mib"))
+    let total = size(val("$$.total"))
+    let video = size(val("$$.vram"))
+    let cap = size(val("$$.capacity"))
+    put(6,15,1,"RAM $used / $total")
+    put(6,w-30,1,if mac { "macOS  /  Unified memory" } else { "VRAM $video / $cap" })
+    put(8,2,if v.page == 1 { 8 } else { 5 }," 1 Overview  ")
+    put(8,16,if v.page == 2 { 8 } else { 5 }," 2 Processes ")
+    put(8,30,if v.page == 3 { 8 } else { 5 }," 3 Models    ")
+    put(8,44,if v.page == 4 { 8 } else { 5 }," 4 History   ")
+    put(8,58,if v.page == 5 { 8 } else { 5 }," 5 Cores    ")
+    let bottom = h-7
+    if v.help {
+        put(10,3,3,"KEYS   /   ? closes this panel")
+        put(11,3,1,"Space freeze   ← → scrub   ↑ ↓ select   L live")
+        put(12,3,1,"[ ] incidents   C compare to live   +/- zoom   Q quit")
+        put(13,3,1,"Enter inspect   mouse click timeline or tab   wheel select")
+        put(14,3,5,"CPU 100% per core • summed RSS includes shared pages")
+    } else if v.page == 5 {
+        core_panel(v,w,bottom)
+    } else if v.page == 4 {
+        let first = Host.query(0,0)
+        put(10,3,2,"HISTORY   /   ${id-first+1} SAMPLES   •   from")
+        Host.clock(10,41,Host.query(4,first),1)
+        put(11,3,5,"Incidents at or before selected sample")
+        Host.events(12,bottom-12,id,w)
+    } else {
+        table(v,w,bottom,rows)
+    }
+    if v.compare {
+        let cpu = Host.query(5,latest)-val("$$.cpu")
+        let mem = Host.query(6,latest)-val("$$.mem")
+        put(bottom,3,3,"COMPARE   live minus selected   CPU $cpu pp   RAM $mem pp")
+    } else {
+        Host.events(bottom,1,id,w)
+    }
+    put(h-5,3,2,"CPU  /  ${v.span} samples   •   peak per column")
+    put(h-5,w-21,5,"[ ] jump incident")
+    let _first = Host.graph(h-4,3,w-6,1,latest,v.span,2,1)
+    let mark = step(0,(id-latest+v.span-1)*(w-6)/v.span,0,w-7)
+    put(h-3,3+mark,3,if latest-id >= v.span { "◀" } else { "▲" })
+    put(h-2,3,5,"Space pause   ← → scrub   Enter inspect   C compare   L live   ?   Q")
+}
+
+fn run() needs { Host } {
+    let v = View {}
+    loop {
+        let w = step(0,Host.width(),0,180)
+        let h = step(0,Host.height(),0,65)
+        let oldest = Host.query(0,0)
+        let newest = Host.query(1,0)
+        let id = if v.cursor == 0 { newest } else { step(v.cursor,0,oldest,newest) }
+        if Host.load(id) == 0 {
+            put(0,0,3,"PULSE • Waiting for recorder…  Q quit")
+            let k = Host.key()
+            if k == 113 || k == 81 { break }
+            continue
+        }
+        let n = count(path_for(v.page))
+        let last = if n > 0 && v.page < 3 { n-1 } else { 0 }
+        if v.page == 5 && w >= 72 && h >= 22 {
+            let per = (w-24)/22*(h-18)
+            let a = (count("$$.core_pct")-1)/per
+            let b = (count("$$.zones")-1)/(h-18)
+            last = step(0,if a > b { a } else { b },0,4095)
+        }
+        v.selected = step(v.selected,0,0,last)
+        draw(v,id,newest,w,h,n)
+        let k = Host.key()
+        if k == 113 || k == 81 { break }
+        if k == 63 { v.help = !v.help }
+        if k == 27 {
+            v.help = false
+            v.detail = false
+        }
+        if k == 1005 && Host.y() == 8 && Host.x() >= 2 && Host.x() < 70 {
+            k = 49+(Host.x()-2)/14
+        }
+        if k >= 49 && k <= 53 {
+            v.page = k-48
+            v.detail = false
+            v.help = false
+            v.selected = 0
+        }
+        if k == 10 && v.page < 3 {
+            v.detail = !v.detail
+            if v.detail { v.cursor = id }
+        }
+        if k == 1003 || k == 107 { v.selected = step(v.selected,-1,0,last) }
+        if k == 1004 || k == 106 { v.selected = step(v.selected,1,0,last) }
+        if k == 1001 || k == 104 {
+            v.cursor = step(id,-1,oldest,newest)
+            v.detail = false
+        }
+        if k == 1002 {
+            v.cursor = step(id,1,oldest,newest)
+            v.detail = false
+        }
+        if k == 1005 && Host.y() == h-4 && w >= 72 {
+            v.cursor = step(newest,-v.span+(Host.x()-2)*v.span/(w-6),oldest,newest)
+            v.detail = false
+        }
+        if k == 91 || k == 93 {
+            let target = Host.query(if k == 91 { 2 } else { 3 },id)
+            if target > 0 {
+                v.cursor = target
+                v.detail = false
+            }
+        }
+        if k == 43 { v.span = step(0,v.span/2,60,3600) }
+        if k == 45 { v.span = step(0,v.span*2,60,3600) }
+        if k == 99 || k == 67 {
+            v.compare = !v.compare
+            if v.compare { v.cursor = id }
+        }
+        if k == 32 && v.cursor == 0 { v.cursor = id }
+        else if k == 108 || k == 76 || k == 32 {
+            v.cursor = 0
+            v.compare = false
+            v.detail = false
+        }
+    }
+}
+
+pub fn main() {
+    provide { Host } {
+        if Host.open() == 1 {
+            run()
+            Host.close()
+        }
+    }
+}

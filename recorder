@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Linux and macOS sampling. Store counters and short names, never command lines."""
+import argparse, collections, fcntl, json, os, re, sqlite3, sys, time
+from pathlib import Path
+import http.client
+import psutil
+import temperatures
+
+MAC = sys.platform == 'darwin' or os.getenv('PULSE_SAMPLER')=='darwin'
+ROOT = Path(os.getenv('PULSE_DIR') or Path.home()/('Library/Application Support/Pulse' if MAC else '.local/state/pulse'))
+NAMES = {'opencode','claude','codex','aider','gemini','pi','ollama','llama-server','vllm','grok'}
+if not MAC:
+    HZ = os.sysconf('SC_CLK_TCK')
+    PAGE = os.sysconf('SC_PAGE_SIZE')
+def clean(s):
+    return re.sub(r'[^a-zA-Z0-9_.:/+-]', '_', s)[:48]
+
+def number(path, scale=1):
+    try:
+        return int(path.read_text()) // scale
+    except (ValueError,OSError):
+        return -1
+
+def devices():
+    for device in Path('/sys/class/drm').glob('card[0-9]*/device'):
+        if (device/'gpu_busy_percent').exists():
+            return device
+    return Path('/nonexistent')
+
+def temperature():
+    for hw in Path('/sys/class/hwmon').glob('hwmon*'):
+        try:
+            if (hw/'name').read_text().strip() in ('k10temp','coretemp'):
+                return hw/'temp1_input'
+        except OSError:
+            pass
+    return Path('/nonexistent')
+
+def models():
+    c = http.client.HTTPConnection('127.0.0.1',11434,timeout=.25)
+    try:
+        c.request('GET','/api/ps')
+        data = json.loads(c.getresponse().read(65536))
+        return [dict(name=clean(m['name']),vram=int(m['size_vram'])>>20,
+                     context=int(m.get('context_length') or 0)) for m in data['models'][:12]]
+    except (KeyError,TypeError,ValueError,OSError,http.client.HTTPException):
+        return None
+    finally:
+        c.close()
+
+def scope(pid):
+    """Read the runtime's cgroup, never treat a shared scope as one agent's usage."""
+    try:
+        root=Path('/sys/fs/cgroup')
+        path=Path(f'/proc/{pid}/cgroup').read_text().split('0::',1)[1].splitlines()[0]
+        group=(root/path.lstrip('/')).resolve()
+        if root not in group.parents:
+            return {}
+        usage=number(group/'memory.current',1048576)
+        limit=number(group/'memory.max',1048576)
+        events=dict(line.split() for line in (group/'memory.events.local').read_text().splitlines())
+        return dict(scope_mib=usage,limit_mib=limit,scope=clean(group.name),
+                    kills=int(events['oom_kill']),hits=int(events['max']))
+    except (OSError,IndexError,KeyError,ValueError):
+        return {}
+
+def darwin_processes(prev,elapsed):
+    """psutil uses libproc on macOS. Never request argv or environment."""
+    allp,ticks={},{}
+    attrs=['pid','ppid','name','create_time','cpu_times','memory_info','status']
+    for process in psutil.process_iter(attrs,ad_value=None):
+        p=process.info
+        if any(p[k] is None for k in attrs) or not p['pid']:
+            continue
+        pid=p['pid']
+        start=int(p['create_time']*1_000_000)
+        key=(pid,start)
+        ticks[key]=p['cpu_times'].user+p['cpu_times'].system
+        delta=ticks[key]-prev[key] if key in prev else -1
+        allp[pid]=dict(pid=pid,ppid=p['ppid'],name=clean(p['name']),start=start,
+                       rss=p['memory_info'].rss>>20,state=clean(p['status'][:1].upper()),
+                       cpu=round(100*delta/elapsed,1) if delta>=0 else None)
+    return grouped(allp,ticks,False)
+
+def processes(prev,elapsed):
+    if MAC:
+        return darwin_processes(prev,elapsed)
+    allp, ticks = {}, {}
+    for pid in psutil.pids():
+        try:
+            with open(f'/proc/{pid}/stat','rb') as f:
+                line=f.read()
+            head,rest=line.rsplit(b')',1)
+            parts=rest.split()
+            name=clean(head.partition(b'(')[2].decode(errors='replace'))
+            key=(pid,int(parts[19]))
+            ticks[key]=int(parts[11])+int(parts[12])
+            cpu=round(100*(ticks[key]-prev[key])/HZ/elapsed,1) if key in prev else None
+            allp[pid]=dict(pid=pid,name=name,ppid=int(parts[1]),start=key[1],
+                           rss=max(0,int(parts[21]))*PAGE//1048576,cpu=cpu,
+                           state=parts[0].decode())
+        except (OSError,ValueError,IndexError):
+            continue
+    return grouped(allp,ticks,True)
+
+def grouped(allp,ticks,linux):
+    groups=collections.defaultdict(list)
+    for p in allp.values():
+        node=p
+        root=None
+        for _ in range(32):
+            if node['name'].lower() in NAMES:
+                root=node
+            node=allp.get(node['ppid'])
+            if not node or node['pid']==1:
+                break
+        if root:
+            groups[root['pid']].append(p)
+    def rank(p):
+        return (p['cpu'] or 0,p['rss'])
+    agents=[]
+    for pid,members in groups.items():
+        root=allp[pid]
+        measured=[m['cpu'] for m in members if m['cpu'] is not None]
+        agents.append(dict(pid=pid,name=root['name'],start=root['start'],
+                       count=len(members),rss=sum(m['rss'] for m in members),
+                       cpu=round(sum(measured),1) if measured else None,
+                       children=[root]+sorted((m for m in members if m!=root),key=rank,reverse=True)[:15],
+                       **(scope(pid) if linux else {})))
+    return ticks,sorted(agents,key=rank,reverse=True)[:32],sorted(allp.values(),key=rank,reverse=True)[:32]
+
+def oom_total():
+    with open('/proc/vmstat') as f:
+        return next((int(x.split()[1]) for x in f if x.startswith('oom_kill ')),None)
+
+def incident(frame,prior):
+    if prior:
+        old={(a['pid'],a['start']):a for a in prior['agents']}
+        for a in frame['agents']:
+            p=old.get((a['pid'],a['start']))
+            if p and a.get('scope')==p.get('scope') and 'kills' in a and 'kills' in p:
+                if a['kills']>p['kills']:
+                    return f"OOM kill in {a['name']} scope"
+                if a['hits']>p['hits']:
+                    return f"Memory limit hit in {a['name']} scope"
+    if prior and frame['oom'] is not None and prior['oom'] is not None and frame['oom']>prior['oom']:
+        return 'Linux recorded an OOM kill / scope unknown'
+    for field,threshold,label in [('mem',90,'RAM above 90%'),('temp',90,'CPU at 90 C or higher'),
+                                  ('cpu',95,'CPU at 95% or higher'),('disk',95,'Root disk at 95% or higher')]:
+        if frame[field]>=threshold and (not prior or prior[field]<threshold):
+            return label
+    return ''
+
+def last_frame(db):
+    row=db.execute('SELECT data FROM frames ORDER BY id DESC LIMIT 1').fetchone()
+    return json.loads(row[0]) if row else None
+
+def disk_io():
+    try:
+        return psutil.disk_io_counters()
+    except (OSError,RuntimeError,NotImplementedError):
+        return None
+
+def collect(db):
+    if not MAC:
+        gpu,temp=devices(),temperature()
+    prev,_,_=processes({},1)
+    then=time.monotonic()
+    psutil.cpu_percent()
+    psutil.cpu_percent(percpu=True)
+    read_zones=temperatures.reader(MAC)
+    io=disk_io()
+    prior=last_frame(db)
+    if prior and prior.get('stamp',0)<psutil.boot_time():
+        prior=None
+    loaded=None
+    next_model=0
+    while True:
+        time.sleep(max(.1,then+2-time.monotonic()))
+        now=time.monotonic()
+        interval=now-then
+        prev,agents,procs=processes(prev,interval)
+        then=now
+        if now>=next_model:
+            loaded=models()
+            next_model=now+10
+        vm=psutil.virtual_memory()
+        current=disk_io()
+        def rate(field):
+            if current is None or io is None:
+                return -1
+            return max(0,round((getattr(current,field)-getattr(io,field))/1024/interval))
+        loads=[round(x) for x in psutil.cpu_percent(percpu=True)]
+        frame=dict(stamp=int(time.time()),cpu=round(psutil.cpu_percent()),mem=round(vm.percent),
+                   ram_mib=(vm.total-vm.available)>>20,total=vm.total>>20,
+                   mac=int(MAC),cores=len(loads),core_pct=loads,zones=read_zones(),
+                   swap_mib=psutil.swap_memory().used>>20 if MAC else -1,
+                   gpu=-1 if MAC else number(gpu/'gpu_busy_percent'),
+                   temp=-1 if MAC else number(temp,1000),
+                   vram=-1 if MAC else number(gpu/'mem_info_vram_used',1048576),
+                   capacity=-1 if MAC else number(gpu/'mem_info_vram_total',1048576),
+                   disk=round(psutil.disk_usage(str(Path.home()) if MAC else '/').percent),
+                   oom=None if MAC else oom_total(),
+                   read_kib=rate('read_bytes'),write_kib=rate('write_bytes'),
+                   agents=agents,processes=procs,models=loaded)
+        io=current
+        event=incident(frame,prior)
+        prior=frame
+        with db:
+            db.execute('DELETE FROM frames WHERE id <= (SELECT max(id)-3599 FROM frames)')
+            db.execute('INSERT INTO frames(stamp,cpu,mem,gpu,event,data) VALUES(?,?,?,?,?,?)',
+                       (frame['stamp'],frame['cpu'],frame['mem'],frame['gpu'],event,json.dumps(frame,separators=(',',':'))))
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser()
+    parser.add_argument('action',nargs='?',default='record',choices=['record','snapshot','agents','models','history','incidents','inspect','compare'])
+    parser.add_argument('args',nargs='*')
+    parser.add_argument('--json',action='store_true',help='JSON is the default for reports')
+    parser.add_argument('--since',default='24h')
+    parser.add_argument('--today',action='store_true')
+    a=parser.parse_args()
+    ROOT.mkdir(parents=True,exist_ok=True,mode=0o700)
+    path=ROOT/'pulse.db'
+    if a.action=='record':
+        lock=open(ROOT/'lock','w')
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        db=sqlite3.connect(path)
+        db.executescript('''PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+            PRAGMA wal_autocheckpoint=256;
+            CREATE TABLE IF NOT EXISTS frames(id INTEGER PRIMARY KEY,stamp INTEGER,cpu INTEGER,
+            mem INTEGER,gpu INTEGER,event TEXT,data TEXT);
+            CREATE INDEX IF NOT EXISTS graph ON frames(id,cpu,mem,gpu);
+            CREATE INDEX IF NOT EXISTS incidents ON frames(id) WHERE event!='';''')
+        collect(db)
+        return
+    db=sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)
+    db.row_factory=sqlite3.Row
+    def get(which=None):
+        if which and ':' in which:
+            t=time.localtime()
+            hh,mm=map(int,which.split(':'))
+            stamp=time.mktime((*t[:3],hh,mm,0,0,0,-1))
+            row=db.execute('select * from frames where stamp between ? and ? order by id limit 1',(stamp,stamp+59)).fetchone()
+        elif which:
+            row=db.execute('select * from frames where id=?',(which,)).fetchone()
+        else:
+            row=db.execute('select * from frames order by id desc limit 1').fetchone()
+        if not row:
+            parser.error('No retained sample at that point')
+        return dict(json.loads(row['data']),id=row['id'],event=row['event'])
+    if a.action in ['history','incidents']:
+        if not re.fullmatch(r'\d+[smh]',a.since):
+            parser.error('Use --since 30m, 1h or 60s')
+        start=time.time()-int(a.since[:-1])*dict(s=1,m=60,h=3600)[a.since[-1]]
+        if a.today:
+            start=time.mktime((*time.localtime()[:3],0,0,0,0,0,-1))
+        out=[dict(row) for row in db.execute('select id,stamp,cpu,mem,gpu,event from frames where stamp>=? order by id',(start,))
+             if row['event'] or a.action=='history']
+    elif a.action=='compare' and len(a.args)==2:
+        before,after=map(get,a.args)
+        out={k:after[k]-before[k] for k in ('stamp','cpu','ram_mib','disk','gpu','vram') if min(before[k],after[k])>=0}
+    elif a.action=='inspect' and len(a.args)==1:
+        out=[p for p in get()['agents'] if a.args[0] in (str(p['pid']),p['name'])]
+    elif a.action=='snapshot':
+        out=get(*a.args[:1])
+    elif a.action in ('agents','models'):
+        out=get()[a.action]
+    else:
+        parser.error('inspect NAME or compare ID ID')
+    print(json.dumps(out,indent=2))
+
+if __name__=='__main__':
+    main()

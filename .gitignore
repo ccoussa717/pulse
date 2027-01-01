@@ -1,0 +1,12 @@
+.toolchain/
+probe
+/pulse
+*.png
+__pycache__/
+*.db*
+/dist/
+/pulse.next
+/private_tap.py
+/pulse.rb.in
+/*PLAN.md
+/CORES.md
