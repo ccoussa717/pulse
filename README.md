@@ -6,7 +6,9 @@ Pulse records CPU, memory, busy processes, agent process trees and loaded
 Ollama models about every two seconds. The last 3,600 samples stay in a
 local SQLite database. That's roughly two hours of continuous recording.
 
-**Preview** · [Install](#install) · [Investigate a spike](#investigate-a-spike) ·
+![Pulse Overview showing live CPU and RAM graphs, agent runtimes, busy processes and a two-hour CPU timeline](docs/screenshots/overview.png)
+
+[Screenshots](#pulse-in-action) · [Install](#install) · [Investigate a spike](#investigate-a-spike) ·
 [Keys](#keys) · [JSON reports](#json-reports) · [Build from source](#build-from-source)
 
 ## Install
@@ -46,6 +48,34 @@ process list won't tell you what was busy a minute ago.
 
 Pulse can only show what it recorded. Short jobs can fall between samples,
 and the oldest samples expire even while you're paused.
+
+## Pulse in action
+
+These captures come from Pulse running on Linux. The Overview above is live.
+The three views below show recorded samples. The hostname is anonymized.
+
+### History · `4`
+
+The CPU cooled down before we opened Pulse. The History tab still shows
+when it crossed 90°C. Press `[` to jump back through those incidents.
+
+![History in rewind mode with temperature incidents and a cursor on the CPU timeline](docs/screenshots/history.png)
+
+### Processes · `2`
+
+At 19:14:14, Blender was using 1,125.9% CPU, equivalent to about 11 fully
+busy logical CPUs. The yellow comparison row shows how much usage changed
+between that sample and the live view.
+
+![Processes at 19:14:14 with Blender at the top and live CPU usage 36 percentage points lower](docs/screenshots/processes.png)
+
+### Cores · `5`
+
+Switch tabs without losing your place. At that same second, the machine
+was at 38% CPU overall, but CPU 18 was at 74%. The thermal zone on the
+right is a separate sensor reading.
+
+![Cores at 19:14:14 showing individual loads for 32 logical CPUs and a Tctl reading of 92°C](docs/screenshots/cores.png)
 
 ## Keys
 
