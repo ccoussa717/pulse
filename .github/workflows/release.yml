@@ -15,6 +15,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
@@ -36,8 +37,7 @@ jobs:
           set -euo pipefail
           if [[ "$RUNNER_OS" == macOS ]]; then
             brew install ncurses sqlite tmux
-            export CPATH="$(brew --prefix ncurses)/include:$(brew --prefix sqlite)/include"
-            export LIBRARY_PATH="$(brew --prefix ncurses)/lib:$(brew --prefix sqlite)/lib"
+            sh prepare-macos.sh
           else
             sudo apt-get update
             sudo apt-get install -y clang libncurses-dev libsqlite3-dev tmux

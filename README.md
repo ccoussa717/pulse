@@ -125,8 +125,7 @@ and SQLite development headers, and Python 3 with psutil:
 ```sh
 # On macOS, install ncurses and sqlite with Homebrew first:
 if [ "$(uname)" = Darwin ]; then
-  export CPATH="$(brew --prefix ncurses)/include:$(brew --prefix sqlite)/include"
-  export LIBRARY_PATH="$(brew --prefix ncurses)/lib:$(brew --prefix sqlite)/lib"
+  sh prepare-macos.sh
 fi
 blood build pulse.main -o pulse
 blood test --engine native
