@@ -5,6 +5,7 @@ probe
 __pycache__/
 *.db*
 /dist/
+/vendor/
 /pulse.next
 /private_tap.py
 /pulse.rb.in
